@@ -183,6 +183,122 @@ penalized_race("HOUST")
 # square of parameters, one big parameter gets a lot of weight => shrunk.
 # ridge is trying to do a dense problem, but this doesn't fit.
 
+# Part 3 - Trees, Forests, Boosting
+
+#3.1
+
+elec <- vic_elec |>
+  index_by(Date = as_date(Time)) |>
+  summarise(Peak = max(Demand) / 1e3,          # peak half-hourly demand (GW)
+            Temp = max(Temperature),           # daily max temperature (C)
+            Holiday = any(Holiday)) |>
+  mutate(Day = wday(Date, label = TRUE),       # day of the week
+         Lag1 = lag(Peak, 1),                  # yesterday's peak
+         Lag7 = lag(Peak, 7),                  # peak one week ago
+         TempLag1 = lag(Temp, 1)) |>           # yesterday's max temperature
+  filter(!is.na(Lag7)) |>
+  as_tibble()
+
+# 3.1b
+#3.1b
+ggplot(elec, aes(Temp, Peak)) +
+  geom_point() +
+  labs(title = "Daily Peak Electricity Demand vs. Max Temperature, Victoria",
+       x = "Daily max temperature (°C)", y = "Peak demand (GW)")
+
+# The scatter of Peak against Temp prints a U shaped scatter plot. This suggests that
+# when the temperature is low, demand rises because of heating. When the temperature is high,
+# demand rises as well because of air conditioning. Peak demand only lowers in temperate 
+# conditions around average daily max temperature.
+
+# 3.2
+features <- c("Day", "Holiday", "Temp", "Lag1", "Lag7")
+
+fit_xgb <- function(d, depth, eta, rounds) {
+  xgboost(x = d[features], y = d$Peak, nrounds = rounds, max_depth = depth,
+          learning_rate = eta, nthreads = 1, seed = 422)
+}
+
+tr <- filter(elec, year(Date) == 2012)
+va <- filter(elec, year(Date) == 2013)
+
+xgb_grid <- expand_grid(depth = c(2, 4, 6), eta = c(0.05, 0.3), rounds = c(100, 500))
+xgb_grid$val_rmse <- NA
+for (i in 1:nrow(xgb_grid)) {
+  m <- fit_xgb(tr, xgb_grid$depth[i], xgb_grid$eta[i], xgb_grid$rounds[i])
+  xgb_grid$val_rmse[i] <- sqrt(mean((va$Peak - predict(m, va[features]))^2))
+}
+xgb_grid <- arrange(xgb_grid, val_rmse)
+xgb_grid
+best <- xgb_grid[1, ]
+
+# The tuning parameters in the code above try 12 combinations.
+# The chosen combination is depth = 2, learning rate = 0.3, rounds = 100, rmse = 0.315.
+# Shallower trees are shown to do better. The depth column is mostly sorted with depth = 2, 4
+# with lower rmse, and only one value of 2 at a lower rmse due to a low learning rate.
+
+# 3.3
+
+test_dates <- elec$Date[year(elec$Date) == 2014]
+refit_dates <- test_dates[seq(1, length(test_dates), by = 28)]
+
+elec_fc <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_lin  <- lm(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train)
+  m_quad <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + Lag1 + Lag7, data = train)
+  m_rf   <- ranger(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train, seed = 422)
+  m_xgb  <- fit_xgb(train, best$depth, best$eta, best$rounds)
+  elec_fc <- bind_rows(elec_fc, tibble(
+    Date = test$Date, Actual = test$Peak,
+    srw = test$Lag7,
+    linear = predict(m_lin, test),
+    quadratic = predict(m_quad, test),
+    forest = predict(m_rf, test)$predictions,
+    boosting = predict(m_xgb, test[features])))
+}
+
+elec_accuracy <- function(fc) {
+  fc |>
+    pivot_longer(-c(Date, Actual), names_to = "Model", values_to = "Forecast") |>
+    group_by(Model) |>
+    summarise(RMSE = sqrt(mean((Actual - Forecast)^2)),
+              MAE = mean(abs(Actual - Forecast))) |>
+    arrange(RMSE)
+}
+elec_accuracy(elec_fc)
+
+# 3.3a
+#   Model      RMSE   MAE
+#<chr>     <dbl> <dbl>
+#  1 boosting  0.318 0.217
+#2 quadratic 0.337 0.226
+#3 forest    0.339 0.226
+#4 linear    0.489 0.336
+#5 srw       0.862 0.497
+
+# To rank the models, 1. Boosting, 2. Quadratic, 3. Forest 4. Linear 5. SRW.
+# Boosting is found to be the best model in this case.
+# This matches what we found for total daily demand in class, with quadratic being top 2.
+# Just boosting and quadratic switch slightly in this case for peak demand.
+
+# 3.3b
+
+max(elec$Peak[year(elec$Date) <= 2013])
+elec_fc |> filter(Actual > max(elec$Peak[year(elec$Date) <= 2013]))
+
+# The regression keeps rising as it goes outside the training range as it's just a formula.
+# Boosting can get closer than forest because it adds up many trees with corrections, as the forest
+# is just an average of many trees. Tree models can underestimate demand in peak days,
+# and a grid operator wants to prioritize minimizing underestimations to avoid electricity outages.
+# Therefore, they don't want to blindly trust a model are a little bit more okay with overestimating.
+
+# 3.4
+
+
 
 
 
