@@ -324,4 +324,126 @@ elec_accuracy(elec_fc2)
 # more than choosing a more complex model. 
 
 
+# 4.1 
+ids <- c("USREC", "GS10", "TB3MS", "UNRATE")
+rec_raw <- map(ids, \(id) fredr(series_id = id) |>
+                 select(date, value) |>
+                 rename(!!id := value)) |>
+  reduce(inner_join, by = "date")
+write_csv(rec_raw, "data/recession_data.csv")
 
+rec_raw <- read_csv("data/recession_data.csv", show_col_types = FALSE)
+
+# 4.2
+
+rec_race <- function(h) {
+  d <- rec_raw |>
+    mutate(term = GS10 - TB3MS,                    # term spread
+           dunemp = UNRATE - lag(UNRATE, 3),       # 3-month change in unemployment
+           rec_h = lead(USREC, h)) |>              # recession h months later
+    filter(date >= as.Date("1954-01-01"),
+           date <= as.Date("2024-12-01") - months(h))
+  first <- which(d$date == as.Date("1979-12-01"))
+  out <- NULL
+  for (o in first:nrow(d)) {
+    train <- d[1:(o - h), ]                        # outcomes known by month o
+    m_term <- glm(rec_h ~ term, family = binomial, data = train)
+    m_unemp <- glm(rec_h ~ dunemp, family = binomial, data = train)
+    m_both <- glm(rec_h ~ term + dunemp, family = binomial, data = train)
+    m_rf <- ranger(factor(rec_h) ~ term + dunemp, data = train,
+                   probability = TRUE, num.trees = 500)
+    out <- bind_rows(out, tibble(
+      origin = d$date[o],
+      target = d$date[o] + months(h),
+      y = d$rec_h[o],
+      bench = mean(train$rec_h),
+      logit_term = predict(m_term, d[o, ], type = "response"),
+      logit_unemp = predict(m_unemp, d[o, ], type = "response"),
+      logit_both = predict(m_both, d[o, ], type = "response"),
+      forest = predict(m_rf, d[o, ])$predictions[, "1"]))
+  }
+  out
+}
+
+#set.seed(422)
+#rec_fc_3 <- rec_race(3)
+#set.seed(422)
+#rec_fc_12 <- rec_race(12)
+#saveRDS(rec_fc_3, "results/rec_fc_3.rds")
+#saveRDS(rec_fc_12, "results/rec_fc_12.rds")
+rec_fc_3 <- readRDS("results/rec_fc_3.rds")
+rec_fc_12 <- readRDS("results/rec_fc_12.rds")
+
+# 4.3
+score <- function(fc) {
+  fc |>
+    pivot_longer(bench:forest, names_to = "Model", values_to = "p") |>
+    group_by(Model) |>
+    summarise(Brier = mean((y - p)^2),
+              AUC = as.numeric(auc(y, p, quiet = TRUE)))
+}
+score(rec_fc_3)
+score(rec_fc_12)
+
+# Tables
+# At h = 3, logit_unemp so unemployment change works best. logit_unemp has the highest
+# AUC at 0.884 and the lowest Brier score at 0.0819. 
+
+# at h = 12, logit_term so the term spread is the best predictor. logit_term has the highest
+# AUC at 0.815 and the lowest Brier score at 0.0843.
+
+# No, neither one beats the benchmark's Brier score at both horizons. 
+# The term spread is a leading indicator. At 12 months the spread carries useful information, but
+# at only 3 months the curve has already turned positive again doesn't beat the benchmark.
+# The change in unemployment is an indicator that shows fast, for example it will show the start
+# of a recession shortly after it starts. That makes it useful for 3 months, but at a 12 month horizon
+# it doesn't show much information in this case. 
+
+# 4.3b 
+# Comparing random forest with the logit models, random forest is always worse in either horizon.
+# At h = 12, its also worse than the benchmark.
+# A flexible machine learning model might have trouble because it has 11 separate recessions in the set including
+# 2020 and the more recent ones in the test sample. This is not enough observations to learn from.
+
+# 4.4
+
+rec_fc_3 |>
+  ggplot(aes(target)) +
+  geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "#D55E00") +
+  labs(title = "Probability of Recession in Three Months, Logit with Unemployment Change",
+       x = "Month being forecast", y = "Probability") +
+  theme_minimal()
+
+# The forecast usually rises after the recession has started, not giving any warning.
+# This makes sense from what we looked at earlier, with unemployment being a caused factor from a recession,
+# not necessarily something good to use to predict it. 
+# This makes it not as useful for a policymaker trying to prevent recessions, although it is still 
+# for recognizing a recession quickly and confirming, it doesn't present the data in a way that 
+# shows leading indicators as predicting future recessions.
+
+# 4.4b
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
+plot(roc_3, legacy.axes = TRUE)
+
+rec_fc_3 |>
+  mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |>
+  summarise(months = n(),
+            avg_forecast = mean(logit_unemp),
+            share_recession = mean(y))
+
+# The forecasts are relatively well calibrated. Although not perfect, the AUC is relatively high
+# but the probability levels aren't reliable in a real world case. 
+
+# 4.4c
+rec_fc_3 |>
+  summarise(TPR = mean(logit_unemp[y == 1] > 0.25),
+            FPR = mean(logit_unemp[y == 0] > 0.25))
+
+# TPR = 0.491, FPR = 0.0582. 
+# In 49% of the months that turned out to be a recession, the rule called it correctly.
+# In 5.8% of the months without a recession, the rule raised a false alarm.
+
+# If missing a recession is much more costly, they should lower the 25% threshold in order for the
+# rule to trigger the alarm more often, raising TPR but also raising FPR.
